@@ -246,36 +246,116 @@ namespace System.Net
             }
         }
 
-        // returns true is the stream could be reused.
+        // Caps for draining an unread request body between keep-alive requests. Without a total
+        // deadline and byte cap, a client that dribbles the body (1 byte/second is enough) pins
+        // a server thread in this loop for as long as it keeps the connection open.
+        private const int MaxDrainBytes = 256 * 1024;
+        private const int DefaultDrainTimeoutMs = 5_000;
+
+        // Returns true if the stream could be reused.
         internal bool FlushInput()
         {
             if (!HasEntityBody)
                 return true;
 
-            int length = 2048;
-            if (_contentLength > 0)
-                length = (int)Math.Min(_contentLength, (long)length);
+            // A body already fully read ends the loop on the first zero-length read below, so the
+            // caps only apply to bodies that still need draining.
+            int timeoutMs = GetDrainTimeoutMs();
 
-            byte[] bytes = new byte[length];
+            // Upper bound for a single read: never consume bytes belonging to the next request.
+            // For chunked bodies there is no declared length, so reads are bounded only by what
+            // the decoder produces. The byte cap below applies to what we actually drain, not to
+            // the declared size: a body the app already read in full ends on the first zero-length
+            // read and must stay reusable even when Content-Length is large.
+            long remaining = _contentLength > 0 ? _contentLength : long.MaxValue;
+
+            long deadlineTimestamp = timeoutMs == Timeout.Infinite
+                ? long.MaxValue
+                : Stopwatch.GetTimestamp() + (long)timeoutMs * Stopwatch.Frequency / 1000;
+
+            byte[] bytes = new byte[2048];
+            int drained = 0;
             while (true)
             {
+                // Never read past the declared body: the bytes after it belong to the next request.
+                int length = (int)Math.Min(remaining, (long)bytes.Length);
+                IAsyncResult ares;
                 try
                 {
-                    IAsyncResult ares = InputStream.BeginRead(bytes, 0, length, null, null);
-                    if (!ares.IsCompleted && !ares.AsyncWaitHandle.WaitOne(1000))
+                    ares = InputStream.BeginRead(bytes, 0, length, null, null);
+                }
+                catch (ObjectDisposedException)
+                {
+                    // The stream was disposed before anything more was read; we never observed
+                    // the end of the body, so the connection is not reusable.
+                    _inputStream = null;
+                    return false;
+                }
+
+                bool completed;
+                try
+                {
+                    completed = ares.IsCompleted;
+                    if (!completed)
+                    {
+                        long msLeft = deadlineTimestamp == long.MaxValue
+                            ? Timeout.Infinite
+                            : (deadlineTimestamp - Stopwatch.GetTimestamp()) * 1000 / Stopwatch.Frequency;
+                        completed = msLeft > 0 && ares.AsyncWaitHandle.WaitOne((int)Math.Min(msLeft, 1000));
+                    }
+
+                    if (!completed)
+                    {
+                        // Stop waiting. DrainEntityBody is a total budget for the drain: once it
+                        // expires we close the connection even if bytes arrive afterwards.
                         return false;
-                    if (InputStream.EndRead(ares) <= 0)
+                    }
+
+                    int read = InputStream.EndRead(ares);
+                    if (read <= 0)
                         return true;
+
+                    remaining -= read;
+                    drained += read;
+                    if (drained > MaxDrainBytes)
+                    {
+                        // The body grew past the cap mid-drain (chunked, or Content-Length larger
+                        // than what was actually sent so far); stop waiting and close instead.
+                        return false;
+                    }
                 }
                 catch (ObjectDisposedException)
                 {
                     _inputStream = null;
-                    return true;
+                    return false;
                 }
                 catch
                 {
                     return false;
                 }
+            }
+        }
+
+        private int GetDrainTimeoutMs()
+        {
+            // Read the configured timeout outside of any try whose ObjectDisposedException catch
+            // could report "drained" when nothing was drained. HttpListener.TimeoutManager throws
+            // ObjectDisposedException after the listener is closed; on paths where the context was
+            // never bound to a listener (404/501) _context._listener is null. A configured value
+            // of TimeSpan.Zero means "use the internal default", matching http.sys semantics.
+            HttpListenerTimeoutManager? timeouts = _context._listener?.TimeoutManager;
+            if (timeouts is null)
+                return DefaultDrainTimeoutMs;
+
+            try
+            {
+                TimeSpan configured = timeouts.DrainEntityBody;
+                // The setter validates 0..ushort.MaxValue seconds, so this cannot overflow int.
+                return configured > TimeSpan.Zero ? (int)configured.TotalMilliseconds : DefaultDrainTimeoutMs;
+            }
+            catch (ObjectDisposedException)
+            {
+                return DefaultDrainTimeoutMs;
             }
         }
 
