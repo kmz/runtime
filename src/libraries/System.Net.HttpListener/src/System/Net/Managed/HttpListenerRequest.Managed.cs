@@ -252,42 +252,39 @@ namespace System.Net
         private const int MaxDrainBytes = 256 * 1024;
         private const int DefaultDrainTimeoutMs = 5_000;
 
+        // Test hooks: managed tests need a short deadline without changing public API.
+        internal static int s_testMaxDrainBytes = -1;
+        internal static int s_testDrainTimeoutMs = -1;
+
         // Returns true if the stream could be reused.
         internal bool FlushInput()
         {
             if (!HasEntityBody)
                 return true;
 
-            // A body already fully read ends the loop on the first zero-length read below, so the
-            // caps only apply to bodies that still need draining.
-            int timeoutMs = GetDrainTimeoutMs();
+            int timeoutMs = s_testDrainTimeoutMs >= 0 ? s_testDrainTimeoutMs : GetDrainTimeoutMs();
 
-            // Upper bound for a single read: never consume bytes belonging to the next request.
-            // For chunked bodies there is no declared length, so reads are bounded only by what
-            // the decoder produces. The byte cap below applies to what we actually drain, not to
-            // the declared size: a body the app already read in full ends on the first zero-length
-            // read and must stay reusable even when Content-Length is large.
-            long remaining = _contentLength > 0 ? _contentLength : long.MaxValue;
+            // The byte cap below applies to what we actually drain, not to the declared size: a
+            // body the app already read in full ends on the first zero-length read and must stay
+            // reusable even when Content-Length is large. Reads use the full buffer; for
+            // Content-Length bodies HttpRequestStream clamps them so bytes belonging to the next
+            // pipelined request are never consumed.
 
-            long deadlineTimestamp = timeoutMs == Timeout.Infinite
-                ? long.MaxValue
-                : Stopwatch.GetTimestamp() + (long)timeoutMs * Stopwatch.Frequency / 1000;
+            long deadlineTimestamp = Stopwatch.GetTimestamp() + (long)timeoutMs * Stopwatch.Frequency / 1000;
 
             byte[] bytes = new byte[2048];
             int drained = 0;
             while (true)
             {
-                // Never read past the declared body: the bytes after it belong to the next request.
-                int length = (int)Math.Min(remaining, (long)bytes.Length);
                 IAsyncResult ares;
                 try
                 {
-                    ares = InputStream.BeginRead(bytes, 0, length, null, null);
+                    ares = InputStream.BeginRead(bytes, 0, bytes.Length, null, null);
                 }
-                catch (ObjectDisposedException)
+                catch (Exception)
                 {
-                    // The stream was disposed before anything more was read; we never observed
-                    // the end of the body, so the connection is not reusable.
+                    // The stream was disposed or failed before anything more was read; we never
+                    // observed the end of the body, so the connection is not reusable.
                     _inputStream = null;
                     return false;
                 }
@@ -298,16 +295,15 @@ namespace System.Net
                     completed = ares.IsCompleted;
                     if (!completed)
                     {
-                        long msLeft = deadlineTimestamp == long.MaxValue
-                            ? Timeout.Infinite
-                            : (deadlineTimestamp - Stopwatch.GetTimestamp()) * 1000 / Stopwatch.Frequency;
+                        long msLeft = (deadlineTimestamp - Stopwatch.GetTimestamp()) * 1000 / Stopwatch.Frequency;
                         completed = msLeft > 0 && ares.AsyncWaitHandle.WaitOne((int)Math.Min(msLeft, 1000));
                     }
 
                     if (!completed)
                     {
-                        // Stop waiting. DrainEntityBody is a total budget for the drain: once it
-                        // expires we close the connection even if bytes arrive afterwards.
+                        // Stop waiting: either the total deadline expired or no data arrived for
+                        // a second. Either way we close the connection instead of pinning this
+                        // thread while the client dribbles the body.
                         return false;
                     }
 
@@ -315,9 +311,11 @@ namespace System.Net
                     if (read <= 0)
                         return true;
 
-                    remaining -= read;
+                    // Note: for chunked bodies this counts decoded payload bytes, not framing
+                    // bytes on the wire. The deadline bounds the wire-side cost as well.
                     drained += read;
-                    if (drained > MaxDrainBytes)
+                    int maxDrain = s_testMaxDrainBytes >= 0 ? s_testMaxDrainBytes : MaxDrainBytes;
+                    if (drained > maxDrain)
                     {
                         // The body grew past the cap mid-drain (chunked, or Content-Length larger
                         // than what was actually sent so far); stop waiting and close instead.
@@ -338,20 +336,22 @@ namespace System.Net
 
         private int GetDrainTimeoutMs()
         {
-            // Read the configured timeout outside of any try whose ObjectDisposedException catch
-            // could report "drained" when nothing was drained. HttpListener.TimeoutManager throws
-            // ObjectDisposedException after the listener is closed; on paths where the context was
-            // never bound to a listener (404/501) _context._listener is null. A configured value
-            // of TimeSpan.Zero means "use the internal default", matching http.sys semantics.
-            HttpListenerTimeoutManager? timeouts = _context._listener?.TimeoutManager;
-            if (timeouts is null)
+            // HttpListener.TimeoutManager throws ObjectDisposedException after the listener is
+            // closed; on paths where the context was never bound to a listener (404/501)
+            // _context._listener is null. A configured value of TimeSpan.Zero means "use an
+            // internal default" (the managed implementation had no effective default before;
+            // http.sys uses 120 seconds there).
+            if (_context._listener is null)
                 return DefaultDrainTimeoutMs;
 
             try
             {
-                TimeSpan configured = timeouts.DrainEntityBody;
+                // The getter itself calls CheckDisposed(), so it must stay inside the try.
+                TimeSpan configured = _context._listener.TimeoutManager.DrainEntityBody;
                 // The setter validates 0..ushort.MaxValue seconds, so this cannot overflow int.
-                return configured > TimeSpan.Zero ? (int)configured.TotalMilliseconds : DefaultDrainTimeoutMs;
+                return configured > TimeSpan.Zero
+                    ? Math.Max(1, (int)configured.TotalMilliseconds)
+                    : DefaultDrainTimeoutMs;
             }
             catch (ObjectDisposedException)
             {

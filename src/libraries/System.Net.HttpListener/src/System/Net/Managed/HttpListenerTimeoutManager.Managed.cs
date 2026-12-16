@@ -17,8 +17,9 @@ namespace System.Net
             get => _drainEntityBody;
             set
             {
-                // Managed implementation currently doesn't pool connections,
-                // so this is a nop other than roundtripping the value.
+                // The managed implementation uses this as the total budget for draining an
+                // unread request body before reusing a keep-alive connection
+                // (HttpListenerRequest.FlushInput). TimeSpan.Zero means "use the internal default".
                 ValidateTimeout(value);
                 _drainEntityBody = value;
             }
