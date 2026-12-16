@@ -303,7 +303,9 @@ namespace System.Net
                     {
                         // Stop waiting: either the total deadline expired or no data arrived for
                         // a second. Either way we close the connection instead of pinning this
-                        // thread while the client dribbles the body.
+                        // thread while the client dribbles the body. End the read first so the
+                        // pending socket completion is not abandoned.
+                        try { InputStream.EndRead(ares); } catch { }
                         return false;
                     }
 
