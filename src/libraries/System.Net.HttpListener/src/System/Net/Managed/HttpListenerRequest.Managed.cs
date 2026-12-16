@@ -252,17 +252,13 @@ namespace System.Net
         private const int MaxDrainBytes = 256 * 1024;
         private const int DefaultDrainTimeoutMs = 5_000;
 
-        // Test hooks: managed tests need a short deadline without changing public API.
-        internal static int s_testMaxDrainBytes = -1;
-        internal static int s_testDrainTimeoutMs = -1;
-
         // Returns true if the stream could be reused.
         internal bool FlushInput()
         {
             if (!HasEntityBody)
                 return true;
 
-            int timeoutMs = s_testDrainTimeoutMs >= 0 ? s_testDrainTimeoutMs : GetDrainTimeoutMs();
+            int timeoutMs = GetDrainTimeoutMs();
 
             // The byte cap below applies to what we actually drain, not to the declared size: a
             // body the app already read in full ends on the first zero-length read and must stay
@@ -316,8 +312,7 @@ namespace System.Net
                     // Note: for chunked bodies this counts decoded payload bytes, not framing
                     // bytes on the wire. The deadline bounds the wire-side cost as well.
                     drained += read;
-                    int maxDrain = s_testMaxDrainBytes >= 0 ? s_testMaxDrainBytes : MaxDrainBytes;
-                    if (drained > maxDrain)
+                    if (drained > MaxDrainBytes)
                     {
                         // The body grew past the cap mid-drain (chunked, or Content-Length larger
                         // than what was actually sent so far); stop waiting and close instead.

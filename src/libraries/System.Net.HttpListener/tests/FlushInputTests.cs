@@ -1,10 +1,8 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
-using System.Diagnostics;
 using System.IO;
 using System.Net.Sockets;
-using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -38,36 +36,6 @@ namespace System.Net.Tests
             var client = new TcpClient(addressFamily);
             client.Connect("localhost", _port);
             return client;
-        }
-
-        private static bool FlushInput(HttpListenerRequest request)
-        {
-            MethodInfo method = typeof(HttpListenerRequest).GetMethod("FlushInput", BindingFlags.Instance | BindingFlags.NonPublic);
-            Assert.NotNull(method);
-            return (bool)method.Invoke(request, Array.Empty<object>());
-        }
-
-        private static async Task<int> ReadUntilEndOrTimeoutAsync(Stream stream, byte[] buffer)
-        {
-            // Reads until the peer closes or 2s pass. Returns bytes read; a timeout means "still open".
-            int total = 0;
-            var timeout = TimeSpan.FromSeconds(2);
-            while (true)
-            {
-                Task<int> read = stream.ReadAsync(buffer.AsMemory(total)).AsTask();
-                if (await Task.WhenAny(read, Task.Delay(timeout)) != read)
-                {
-                    return -1; // connection still open after timeout
-                }
-
-                int n = await read;
-                if (n == 0)
-                {
-                    return total;
-                }
-
-                total += n;
-            }
         }
 
         [Fact]
